@@ -430,7 +430,7 @@ input:focus, button:focus-visible {
 .halts-table {
   width: 100%;
   border-collapse: collapse;
-  min-width: 1100px;
+  min-width: 1220px;
 }
 
 .halts-table th {
@@ -484,6 +484,7 @@ input:focus, button:focus-visible {
 }
 
 .time-cell strong { display: block; font-size: 0.95rem; }
+.price-cell { font-weight: 800; white-space: nowrap; }
 .muted-text { color: var(--muted); }
 
 .status {

@@ -10,6 +10,7 @@ This project is intended as an informational monitoring dashboard. It is not fin
 - Highlights volatility/LULD-related halt codes: `LUDP`, `LUDS`, `M`, `T5`, and `T7`.
 - Predicts volatility halt resume windows using configurable `5m`, `10m`, and `20m` windows.
 - Uses official `ResumptionTradeTime` when available, overriding predictions.
+- Displays a best-effort pre-halt price from Yahoo Finance one-minute chart data.
 - Browser notifications for halt detection and resumption countdowns.
 - Global toggle for all volatility halt alerts.
 - Per-symbol alert toggles when global volatility alerts are off.
@@ -23,6 +24,8 @@ This project is intended as an informational monitoring dashboard. It is not fin
 - Predictions are only for volatility-style halts and are clearly labeled as predictions.
 - Official `ResumptionTradeTime` is the source of truth when available.
 - Non-volatility halts, such as news pending or regulatory halts, do not use fixed resume predictions.
+- The pre-halt price uses an unofficial, no-credential Yahoo Finance endpoint. It is the latest available one-minute close at or before the halt—not a guaranteed consolidated last-trade tick—and may be unavailable because of symbol coverage, intraday-history limits, rate limiting, or provider changes.
+- NASDAQ's `PauseThresholdPrice` is not used as the pre-halt price because it represents a different value.
 
 ## Setup
 
@@ -100,10 +103,11 @@ Environment variables:
 - `THR_PORT`: backend port, default `8787`.
 - `HALT_RSS_URL`: RSS feed URL, default NASDAQ Trader trade halt RSS.
 - `POLL_INTERVAL_MS`: polling interval, default `60000`.
+- `PRE_HALT_PRICE_LOOKUP_ENABLED`: enable the unofficial Yahoo Finance pre-halt lookup, default `true`; set to `false` to disable it.
 
 Copy `.env.example` if you want a local reference for configurable values. The app reads environment variables from the shell or hosting platform; it does not load `.env` files by itself.
 
-Halt/feed cache data is stored on the server in `data/store.json`.
+Halt/feed cache data, including successful pre-halt price lookups and bounded lookup-attempt state, is stored on the server in `data/store.json`. Price lookups run after halt-feed updates, are grouped by symbol and halt date, use limited concurrency, and do not block NASDAQ feed polling. Only records in the current feed are eligible for lookup, so old cached records are not bulk-backfilled on startup.
 
 User-specific data is stored client-side in each browser:
 

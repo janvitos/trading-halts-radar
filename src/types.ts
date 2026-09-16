@@ -8,6 +8,16 @@ export type Prediction = {
 
 export type HaltStatus = 'halted' | 'official_resume_scheduled' | 'prediction_extended' | 'awaiting_official' | 'ended' | 'resumed';
 
+export type PreHaltPrice = {
+  status: 'pending' | 'available' | 'unavailable';
+  value: number | null;
+  currency: string | null;
+  asOf: string | null;
+  source: 'yahoo_chart';
+  attempts: number;
+  lastAttemptAt: string | null;
+};
+
 export type HaltRecord = {
   id: string;
   symbol: string;
@@ -24,6 +34,7 @@ export type HaltRecord = {
   quoteResumeAt: string | null;
   tradeResumeAt: string | null;
   pauseThresholdPrice: string;
+  preHaltPrice: PreHaltPrice;
   isVolatility: boolean;
   firstSeenAt: string;
   lastSeenAt: string;

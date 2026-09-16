@@ -177,6 +177,26 @@ function formatIsoDate(iso: string | null | undefined) {
   return DATE_FORMATTER.format(date);
 }
 
+function formatPreHaltPrice(record: HaltRecord) {
+  const price = record.preHaltPrice;
+  if (price.status !== 'available' || price.value === null) return '-';
+  try {
+    return new Intl.NumberFormat('en-US', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: price.value < 1 ? 4 : 2
+    }).format(price.value);
+  } catch {
+    return price.value.toFixed(price.value < 1 ? 4 : 2);
+  }
+}
+
+function preHaltPriceTitle(record: HaltRecord) {
+  if (record.preHaltPrice.status === 'available') {
+    return `Best-effort Yahoo Finance 1-minute close at ${formatIso(record.preHaltPrice.asOf)} ET`;
+  }
+  return record.preHaltPrice.status === 'pending' ? 'Best-effort price lookup pending' : 'Best-effort pre-halt price unavailable';
+}
+
 function formatSeconds(seconds: number) {
   const sign = seconds < 0 ? '-' : '';
   const absolute = Math.abs(seconds);
@@ -429,6 +449,7 @@ function HaltTable({ records, state, setWatchedSymbols, now }: { records: HaltRe
           <thead>
             <tr>
               <th>Symbol</th>
+              <th>Pre-halt price</th>
               <th>Reason</th>
               <th>Halt</th>
               <th>Predicted</th>
@@ -466,6 +487,7 @@ function HaltRow({ record, state, now, onToggle }: { record: HaltRecord; state: 
       <td>
         <div className="symbol-cell"><strong>{record.symbol}</strong><span>{record.issueName || record.market}</span></div>
       </td>
+      <td><span className="price-cell" title={preHaltPriceTitle(record)}>{formatPreHaltPrice(record)}</span></td>
       <td><ReasonBadge record={record} /></td>
       <td><TimeCell iso={record.haltAt} raw={record.haltTime} /></td>
       <td>{record.prediction.targetAt ? <TimeCell iso={record.prediction.targetAt} /> : <span className="muted-text">-</span>}</td>
@@ -494,6 +516,7 @@ function HaltCard({ record, state, now, onToggle }: { record: HaltRecord; state:
         <span className={`status status-${record.status}`}>{statusLabel(record)}</span>
       </div>
       <div className="card-grid">
+        <Detail label="Pre-halt price" value={formatPreHaltPrice(record)} title={preHaltPriceTitle(record)} />
         <Detail label="Halt" value={`${record.haltTime || formatIso(record.haltAt)} ET`} />
         <Detail label="Predicted" value={record.prediction.targetAt ? `${formatIso(record.prediction.targetAt)} ET` : '-'} />
         <Detail label="Quote Resume" value={record.quoteResumeAt ? `${formatIso(record.quoteResumeAt)} ET` : '-'} />
@@ -549,8 +572,8 @@ function TimeCell({ iso, raw }: { iso: string | null; raw?: string }) {
   );
 }
 
-function Detail({ label, value }: { label: string; value: string }) {
-  return <div className="detail"><span>{label}</span><strong>{value}</strong></div>;
+function Detail({ label, value, title }: { label: string; value: string; title?: string }) {
+  return <div className="detail" title={title}><span>{label}</span><strong>{value}</strong></div>;
 }
 
 function App() {

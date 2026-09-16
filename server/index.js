@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { XMLParser } from 'fast-xml-parser';
 import { DateTime } from 'luxon';
+import { fetchYahooChart, selectPreHaltPrice, toYahooSymbol } from './preHaltPrice.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -16,6 +17,9 @@ const RSS_URL = process.env.HALT_RSS_URL || 'https://www.nasdaqtrader.com/rss.as
 const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS || 60_000);
 const ET_ZONE = 'America/New_York';
 const VOLATILITY_CODES = new Set(['LUDP', 'LUDS', 'M', 'T5', 'T7']);
+const PRE_HALT_PRICE_LOOKUP_ENABLED = !['0', 'false', 'no'].includes(clean(process.env.PRE_HALT_PRICE_LOOKUP_ENABLED).toLowerCase());
+const PRE_HALT_PRICE_MAX_ATTEMPTS = 3;
+const PRE_HALT_PRICE_CONCURRENCY = 3;
 
 const defaultSettings = {
   alertAllVolatility: false,
@@ -48,6 +52,7 @@ let store = {
 
 let saveTimer = null;
 const clients = new Set();
+const priceLookupsInFlight = new Set();
 
 function clean(value) {
   return String(value ?? '').trim();
@@ -55,6 +60,28 @@ function clean(value) {
 
 function normalizeSymbol(symbol) {
   return clean(symbol).toUpperCase().replace('/', '.');
+}
+
+function normalizePreHaltPrice(value, legacyUnavailable = false) {
+  const attempts = Number.isInteger(value?.attempts) && value.attempts >= 0 ? value.attempts : 0;
+  const available = value?.status === 'available' && Number.isFinite(value?.value);
+  const unavailable = value?.status === 'unavailable'
+    || (!available && attempts >= PRE_HALT_PRICE_MAX_ATTEMPTS)
+    || (!available && legacyUnavailable && attempts === 0 && !value?.lastAttemptAt);
+  return {
+    status: available ? 'available' : unavailable ? 'unavailable' : 'pending',
+    value: available ? value.value : null,
+    currency: available && typeof value.currency === 'string' ? value.currency : null,
+    asOf: available && typeof value.asOf === 'string' ? value.asOf : null,
+    source: 'yahoo_chart',
+    attempts,
+    lastAttemptAt: typeof value?.lastAttemptAt === 'string' ? value.lastAttemptAt : null
+  };
+}
+
+function publicPreHaltPrice(value) {
+  const price = normalizePreHaltPrice(value);
+  return !PRE_HALT_PRICE_LOOKUP_ENABLED && price.status === 'pending' ? { ...price, status: 'unavailable' } : price;
 }
 
 function parseEt(dateText, timeText) {
@@ -158,6 +185,7 @@ function publicState() {
   const halts = Object.values(store.halts)
     .map((record) => ({
       ...record,
+      preHaltPrice: publicPreHaltPrice(record.preHaltPrice),
       prediction: predictionFor(record, nowMs),
       status: statusFor(record, nowMs),
       watched: false
@@ -260,7 +288,7 @@ function normalizeStoredHalts(halts) {
 
   for (const record of Object.values(halts || {})) {
     const id = haltId(record);
-    const normalizedRecord = { ...record, id };
+    const normalizedRecord = { ...record, id, preHaltPrice: normalizePreHaltPrice(record.preHaltPrice, true) };
     const existing = normalized[id];
     normalized[id] = existing ? mergeHaltData(existing, normalizedRecord, existing.lastSeenAt || seenAt) : normalizedRecord;
   }
@@ -280,12 +308,15 @@ function mergeRecords(records) {
   for (const record of records) {
     const existing = store.halts[record.id];
     if (!existing) {
-      store.halts[record.id] = { ...record, firstSeenAt: seenAt, lastSeenAt: seenAt };
+      store.halts[record.id] = { ...record, preHaltPrice: normalizePreHaltPrice(), firstSeenAt: seenAt, lastSeenAt: seenAt };
       changed = true;
       continue;
     }
 
     const mergedData = mergeHaltData(existing, record, seenAt);
+    if (mergedData.preHaltPrice?.status === 'unavailable' && mergedData.preHaltPrice.attempts === 0) {
+      mergedData.preHaltPrice = normalizePreHaltPrice();
+    }
     const merged = record.tradeResumeAt ? clearEndedState(mergedData) : mergedData;
     if (JSON.stringify(existing) !== JSON.stringify(merged)) {
       store.halts[record.id] = merged;
@@ -296,6 +327,68 @@ function mergeRecords(records) {
   }
 
   return reconcileEndedVolatilityHalts(records, seenAt) || changed;
+}
+
+async function enrichPreHaltPrices(records) {
+  if (!PRE_HALT_PRICE_LOOKUP_ENABLED) return;
+
+  const grouped = new Map();
+  for (const record of records) {
+    const stored = store.halts[record.id];
+    if (!stored?.haltAt) continue;
+    const price = normalizePreHaltPrice(stored.preHaltPrice);
+    if (price.status !== 'pending' || price.attempts >= PRE_HALT_PRICE_MAX_ATTEMPTS) continue;
+
+    const yahooSymbol = toYahooSymbol(stored.symbol);
+    if (!yahooSymbol) continue;
+    const key = `${yahooSymbol}|${stored.haltDate}`;
+    if (!grouped.has(key)) grouped.set(key, { key, symbol: stored.symbol, records: [] });
+    grouped.get(key).records.push(stored);
+  }
+
+  const groups = [...grouped.values()].filter((group) => !priceLookupsInFlight.has(group.key));
+  for (const group of groups) priceLookupsInFlight.add(group.key);
+  let nextGroup = 0;
+
+  async function processGroup(group) {
+    const attemptedAt = new Date().toISOString();
+    for (const record of group.records) {
+      const price = normalizePreHaltPrice(record.preHaltPrice);
+      record.preHaltPrice = { ...price, attempts: price.attempts + 1, lastAttemptAt: attemptedAt };
+    }
+
+    try {
+      const payload = await fetchYahooChart(group.symbol, group.records.map((record) => record.haltAt));
+      for (const record of group.records) {
+        const selected = selectPreHaltPrice(payload, record.haltAt);
+        const price = normalizePreHaltPrice(record.preHaltPrice);
+        record.preHaltPrice = selected ? {
+          ...price,
+          status: 'available',
+          value: selected.value,
+          currency: selected.currency,
+          asOf: selected.asOf
+        } : normalizePreHaltPrice(price);
+      }
+    } catch (error) {
+      console.warn(`Pre-halt price lookup failed for ${group.symbol}:`, error.message);
+      for (const record of group.records) record.preHaltPrice = normalizePreHaltPrice(record.preHaltPrice);
+    } finally {
+      priceLookupsInFlight.delete(group.key);
+      scheduleSave();
+      broadcast();
+    }
+  }
+
+  async function worker() {
+    while (nextGroup < groups.length) {
+      const group = groups[nextGroup];
+      nextGroup += 1;
+      await processGroup(group);
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(PRE_HALT_PRICE_CONCURRENCY, groups.length) }, worker));
 }
 
 async function pollFeed() {
@@ -332,6 +425,7 @@ async function pollFeed() {
 
     scheduleSave();
     if (changed) broadcast();
+    void enrichPreHaltPrices(records).catch((error) => console.warn('Pre-halt price enrichment failed:', error.message));
   } catch (error) {
     store.feed = {
       ...store.feed,
