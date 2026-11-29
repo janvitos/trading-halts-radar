@@ -72,5 +72,4 @@ export type AppState = {
   settings: Settings;
   feed: FeedState;
   volatilityCodes: string[];
-  serverTime: string;
 };

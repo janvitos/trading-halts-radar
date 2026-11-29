@@ -180,9 +180,22 @@ function statusFor(record, nowMs = Date.now()) {
   return 'halted';
 }
 
+// Mirrors isExpiredVolatilityHalt in src/main.tsx: the client never shows volatility
+// halts from a previous ET day (or today's after 16:00 ET), so don't send them.
+function isExpiredVolatilityHalt(record, now) {
+  if (!record.isVolatility || !record.haltAt) return false;
+  const halt = DateTime.fromISO(record.haltAt, { zone: ET_ZONE });
+  if (!halt.isValid) return false;
+  const haltDay = halt.toISODate();
+  const today = now.toISODate();
+  return today > haltDay || (today === haltDay && now.hour >= 16);
+}
+
 function publicState() {
   const nowMs = Date.now();
+  const nowEt = DateTime.fromMillis(nowMs, { zone: ET_ZONE });
   const halts = Object.values(store.halts)
+    .filter((record) => !isExpiredVolatilityHalt(record, nowEt))
     .map((record) => ({
       ...record,
       preHaltPrice: publicPreHaltPrice(record.preHaltPrice),
@@ -197,8 +210,7 @@ function publicState() {
     watchedSymbols: {},
     settings: defaultSettings,
     feed: store.feed,
-    volatilityCodes: [...VOLATILITY_CODES],
-    serverTime: new Date().toISOString()
+    volatilityCodes: [...VOLATILITY_CODES]
   };
 }
 
@@ -242,11 +254,13 @@ function clearEndedState(record) {
   return activeRecord;
 }
 
-function isUnresolvedVolatility(record) {
-  return record.isVolatility && record.haltAt && !record.tradeResumeAt && !record.endedAt;
+function isUnresolvedHalt(record) {
+  return record.haltAt && !record.tradeResumeAt && !record.endedAt;
 }
 
-function reconcileEndedVolatilityHalts(records, seenAt) {
+// Ends unresolved halts that have left the feed (Nasdaq keeps ongoing halts listed,
+// even for years). Volatility halts also end when a later one for the symbol appears.
+function reconcileEndedHalts(records, seenAt) {
   let changed = false;
   const currentIds = new Set(records.map((record) => record.id));
   const latestVolatilityBySymbol = new Map();
@@ -261,7 +275,7 @@ function reconcileEndedVolatilityHalts(records, seenAt) {
   for (const [id, record] of Object.entries(store.halts)) {
     const haltMs = Date.parse(record.haltAt);
     const latestSymbolHaltMs = latestVolatilityBySymbol.get(record.symbol) || 0;
-    const superseded = Number.isFinite(haltMs) && latestSymbolHaltMs > haltMs;
+    const superseded = record.isVolatility && Number.isFinite(haltMs) && latestSymbolHaltMs > haltMs;
 
     if (record.endedAt) {
       if (currentIds.has(id) && !record.tradeResumeAt && !superseded) {
@@ -271,7 +285,7 @@ function reconcileEndedVolatilityHalts(records, seenAt) {
       continue;
     }
 
-    if (!isUnresolvedVolatility(record)) continue;
+    if (!isUnresolvedHalt(record)) continue;
     const endedReason = superseded ? 'superseded' : currentIds.has(id) ? '' : 'missing_from_feed';
     if (!endedReason) continue;
 
@@ -296,8 +310,13 @@ function normalizeStoredHalts(halts) {
   return normalized;
 }
 
+// Called every second so time-derived status/prediction changes reach the page
+// promptly; only actually sends when the state differs from the last send.
+let lastPayload = '';
 function broadcast() {
   const payload = `data: ${JSON.stringify(publicState())}\n\n`;
+  if (payload === lastPayload) return;
+  lastPayload = payload;
   for (const response of clients) response.write(payload);
 }
 
@@ -326,7 +345,9 @@ function mergeRecords(records) {
     }
   }
 
-  return reconcileEndedVolatilityHalts(records, seenAt) || changed;
+  // An empty feed is almost certainly a Nasdaq-side glitch; don't end every halt over it.
+  if (records.length === 0) return changed;
+  return reconcileEndedHalts(records, seenAt) || changed;
 }
 
 async function enrichPreHaltPrices(records) {
@@ -399,7 +420,6 @@ async function pollFeed() {
     lastPollAt: pollStartedAt.toISOString(),
     nextPollAt: new Date(pollStartedAt.getTime() + POLL_INTERVAL_MS).toISOString()
   };
-  broadcast();
 
   try {
     const response = await fetch(RSS_URL, {
@@ -454,7 +474,7 @@ app.post('/api/poll-now', async (_req, res) => {
 app.get('/events', (req, res) => {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
-    'Cache-Control': 'no-cache, no-transform',
+    'Cache-Control': 'no-cache',
     Connection: 'keep-alive',
     'X-Accel-Buffering': 'no'
   });
